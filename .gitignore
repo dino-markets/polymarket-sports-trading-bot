@@ -1,4 +1,6 @@
 orders.json
+orders.json.tmp
+orders.json.lock
 __pycache__/
 .env
 *.key

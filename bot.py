@@ -23,7 +23,8 @@ import urllib.request
 API = "https://api.dino.markets/v2/odds"
 VENUE = "polymarket"
 VENUE_NAME = "Polymarket"
-LEDGER = "orders.json"
+LEDGER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "orders.json")
+HELD = ("sent", "bought", "unknown")  # states that stop a second order on a market
 
 # The fair price is built from sportsbooks only, so prediction markets and
 # betting exchanges are left out of it.
@@ -34,7 +35,7 @@ NOT_SPORTSBOOKS = {
 
 
 def fetch(league, market, key, cursor=None):
-    params = {"league": league, "markets": market}
+    params = {"league": league, "markets": market, "limit": 100}
     if cursor:
         params["cursor"] = cursor
     request = urllib.request.Request(
@@ -138,83 +139,142 @@ def print_table(rows):
         print("  ".join(cell.ljust(width) for cell, width in zip(row, widths)).rstrip())
 
 
+def hold_lock():
+    """One trading run at a time: two runs must not read the same empty ledger."""
+    lock = open(LEDGER + ".lock", "w")
+    try:
+        import fcntl
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except ImportError:
+        pass  # no file locks on this system: do not start two runs at once
+    except OSError:
+        sys.exit("Another run of this bot is trading right now. Wait for it to finish.")
+    return lock
+
+
 def load_ledger():
+    if not os.path.exists(LEDGER):
+        return {}
     try:
         with open(LEDGER) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+            ledger = json.load(f)
+    except (OSError, ValueError) as error:
+        sys.exit(f"{LEDGER} cannot be read ({error}). Fix or move it before trading: "
+                 "without it the bot cannot tell what it already bought.")
+    if not isinstance(ledger, dict):
+        sys.exit(f"{LEDGER} is not in the bot's format. Fix or move it before trading.")
+    return ledger
 
 
 def save_ledger(ledger):
-    with open(LEDGER, "w") as f:
+    with open(LEDGER + ".tmp", "w") as f:
         json.dump(ledger, f, indent=2)
+    os.replace(LEDGER + ".tmp", LEDGER)
 
 
 def open_client():
     key = os.environ.get("POLYMARKET_PRIVATE_KEY")
     if not key:
-        sys.exit("--trade needs POLYMARKET_PRIVATE_KEY (and POLYMARKET_WALLET if your funds sit in another wallet).")
+        sys.exit("--trade needs POLYMARKET_PRIVATE_KEY and, for most accounts, POLYMARKET_WALLET "
+                 "(the wallet address on your Polymarket profile).")
     try:
         from polymarket import SecureClient
     except ImportError:
         sys.exit("--trade needs Polymarket's SDK: pip install polymarket-client (Python 3.11+).")
-    return SecureClient.create(private_key=key, wallet=os.environ.get("POLYMARKET_WALLET") or None)
+    try:
+        return SecureClient.create(private_key=key, wallet=os.environ.get("POLYMARKET_WALLET") or None)
+    except Exception as error:
+        sys.exit(f"Could not open your Polymarket account ({type(error).__name__}: {error}).\n"
+                 "Set POLYMARKET_WALLET to the wallet address on your Polymarket profile, and trade once on "
+                 "polymarket.com first so that wallet is funded and approved.")
+
+
+# SDK errors that mean no order was placed, so the market may be tried again.
+NOT_PLACED = {"UserInputError", "InsufficientLiquidityError", "InsufficientAllowanceError", "RequestRejectedError"}
 
 
 def place(client, row, stake):
-    """Buy `stake` dollars of one outcome, never paying above the price we saw.
+    """Buy `stake` dollars of one outcome at the price we saw or better.
 
     Fill-and-kill: whatever does not fill at once is cancelled, so the bot
-    leaves no resting orders behind.
+    leaves no resting orders behind. Returns (state, text): "bought", "none"
+    when nothing was bought, "unknown" when the venue's answer is unclear.
     """
-    return client.place_market_order(
-        token_id=row["market_id"],
-        side="BUY",
-        amount=f"{stake:.2f}",
-        max_price=f"{row['price']:.3f}",
-        order_type="FAK",
-    )
+    try:
+        answer = client.place_market_order(
+            token_id=row["market_id"],
+            side="BUY",
+            amount=f"{stake:.2f}",
+            max_price=f"{row['price']:.3f}",
+            order_type="FAK",
+        )
+    except Exception as error:
+        if type(error).__name__ in NOT_PLACED:
+            return "none", f"{type(error).__name__}: {error}"
+        raise
+    if not getattr(answer, "ok", False):
+        return "none", f"not filled ({getattr(answer, 'code', None) or answer})"
+    status = getattr(answer, "status", None)
+    if status == "matched":
+        return "bought", str(answer)
+    return "unknown", f"status {status}: {answer}"
 
 
 def trade(rows, args):
-    """Buy each side the venue prices below fair, once per market."""
+    """Buy each side the venue prices below fair, once per market.
+
+    orders.json holds one entry per market with a state: "sent" (the order went
+    out and the run died before the answer), "bought", "unknown" (the answer
+    never came, so the order may have gone through) and "none" (nothing was
+    bought). A market in one of the first three states is skipped.
+    """
+    lock = hold_lock()  # held until the program exits
     ledger = load_ledger()
-    picks = []
+    picks, seen = [], set()
     for r in rows:
         if r["gap"] < args.min_gap:
             continue  # the venue is dearer than fair: nothing to buy
+        entry = ledger.get(r["market_id"] or "")
         if r["live"]:
             reason = "game is in play"
         elif not r["market_id"]:
             reason = "no market id in the answer"
-        elif r["market_id"] in ledger:
-            reason = "already bought in an earlier run"
+        elif r["market_id"] in seen:
+            continue
+        elif entry and entry.get("state", "sent") in HELD:
+            reason = f"already in orders.json as {entry.get('state', 'sent')}"
         else:
+            seen.add(r["market_id"])
             picks.append(r)
             continue
-        print(f"skip  {r['side']} ({r['game']}): {reason}")
+        print(f"skip   {r['side']} ({r['game']}): {reason}")
     picks = picks[:args.max_orders]
     if not picks:
         print("Nothing to buy.")
-        return
+        return lock
     client = open_client()
     for r in picks:
         label = f"{r['side']} at {r['price']:.3f} or better, ${args.stake:.2f} ({r['game']})"
         # Written before the order goes out: if the run dies mid-order, the
         # next run skips this market instead of buying it twice.
-        ledger[r["market_id"]] = {"side": r["side"], "game": r["game"], "price": round(r["price"], 4),
-                                  "stake": args.stake, "at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                                  "result": "sent"}
+        entry = {"side": r["side"], "game": r["game"], "price": round(r["price"], 4), "stake": args.stake,
+                 "at": datetime.datetime.now(datetime.timezone.utc).isoformat(), "state": "sent"}
+        ledger[r["market_id"]] = entry
         save_ledger(ledger)
         try:
-            answer = place(client, r, args.stake)
-            ledger[r["market_id"]]["result"] = str(answer)
-            print(f"buy   {label}: {answer}")
-        except Exception as error:  # the venue refused, or nothing was on offer at that price
-            ledger[r["market_id"]]["result"] = f"failed: {error}"
-            print(f"fail  {label}: {error}")
+            state, text = place(client, r, args.stake)
+        except Exception as error:  # no answer: the order may or may not have gone through
+            state, text = "unknown", f"{type(error).__name__}: {error}"
+        entry["state"], entry["result"] = state, text
         save_ledger(ledger)
+        if state == "bought":
+            print(f"bought {label}: {text}")
+        elif state == "none":
+            print(f"none   {label}: {text}")
+        else:
+            print(f"check  {label}: {text}. The order may have gone through: look at your {VENUE_NAME} "
+                  "account. This market is skipped until you remove it from orders.json.")
+    return lock
 
 
 def main():
@@ -260,7 +320,7 @@ def main():
         print(f"No {VENUE_NAME} price is {args.min_gap:g}+ points from the sportsbook fair price right now.")
     if args.trade:
         print()
-        trade(rows, args)
+        lock = trade(rows, args)  # noqa: F841 (kept open so the lock holds)
 
 
 if __name__ == "__main__":
