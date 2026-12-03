@@ -1,0 +1,5 @@
+orders.json
+__pycache__/
+.env
+*.key
+*.pem
