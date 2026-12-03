@@ -2,7 +2,7 @@
 
 A Polymarket trading bot for sports. It compares each Polymarket game price with the fair price from up to 70 sportsbooks, prints the games where Polymarket is 5 points or more away, and can buy the underpriced side with your own Polymarket account.
 
-One Python file. Prices come from the [dino.markets](https://dino.markets) odds API, which returns sportsbook and Polymarket prices for the same game in one request.
+One Python file. Prices come from the [dino.markets](https://dino.markets) odds API, which returns sportsbook and Polymarket prices for the same game in one request. The step by step guide is at https://dino.markets/guides/polymarket-sports-trading-bot/
 
 ## What it prints
 
